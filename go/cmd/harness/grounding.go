@@ -35,6 +35,10 @@ func runGrounding(args []string) {
 		runGroundingStats(args[1:])
 	case "query":
 		runGroundingQuery(args[1:])
+	case "search":
+		runGroundingSearch(args[1:])
+	case "cite":
+		runGroundingCite(args[1:])
 	case "validate":
 		runGroundingValidate(args[1:])
 	default:
@@ -190,6 +194,222 @@ func runGroundingQuery(args []string) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(out)
+}
+
+func runGroundingSearch(args []string) {
+	fs := flag.NewFlagSet("grounding search", flag.ExitOnError)
+	dbPath := fs.String("db", defaultGroundingDB(), "Path to grounding SQLite DB")
+	query := fs.String("query", "", "Search query (required)")
+	limit := fs.Int("limit", 5, "Max hits to return")
+	asJSON := fs.Bool("json", false, "Emit JSON instead of human-readable")
+	_ = fs.Parse(args)
+	if *query == "" {
+		fmt.Fprintln(os.Stderr, "--query is required")
+		os.Exit(1)
+	}
+	store, err := openStore(*dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open: %v\n", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	hits, err := store.Search(context.Background(), *query, *limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "search: %v\n", err)
+		os.Exit(2)
+	}
+	if *asJSON {
+		out := make([]map[string]interface{}, 0, len(hits))
+		for _, h := range hits {
+			row := map[string]interface{}{
+				"passage_id":    h.Passage.ID,
+				"passage_hash":  hex.EncodeToString(h.Passage.PassageHash[:]),
+				"score":         h.Score,
+				"text":          h.Passage.Text,
+			}
+			if h.Source != nil {
+				row["source_system"] = h.Source.SourceSystem
+				row["external_id"] = h.Source.ExternalID
+				row["url"] = h.Source.URL
+				row["title"] = h.Source.Title
+			}
+			out = append(out, row)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return
+	}
+	fmt.Printf("Top %d hits for: %s\n\n", len(hits), *query)
+	for i, h := range hits {
+		title := ""
+		extID := ""
+		if h.Source != nil {
+			title = h.Source.Title
+			extID = h.Source.SourceSystem + ":" + h.Source.ExternalID
+		}
+		fmt.Printf("%d. score=%.2f  %s\n   [%s]  %s\n   text: %s\n\n",
+			i+1, h.Score, extID, h.Passage.ID,
+			truncateLine(title, 100),
+			truncateLine(h.Passage.Text, 220))
+	}
+}
+
+func truncateLine(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func runGroundingCite(args []string) {
+	fs := flag.NewFlagSet("grounding cite", flag.ExitOnError)
+	dbPath := fs.String("db", defaultGroundingDB(), "Path to grounding SQLite DB")
+	question := fs.String("question", "", "Research question (required)")
+	searchQuery := fs.String("search", "", "Optional pre-search query (else --passage-ids must be set)")
+	limit := fs.Int("limit", 5, "Max passages to retrieve via --search")
+	passageIDsFlag := fs.String("passage-ids", "", "Comma-separated PassageIDs (alternative to --search)")
+	model := fs.String("model", "opus", "Claude model alias")
+	claudeBin := fs.String("claude", "claude", "Path to claude CLI")
+	timeout := fs.Duration("timeout", 5*time.Minute, "Timeout for the LLM call")
+	_ = fs.Parse(args)
+	if *question == "" {
+		fmt.Fprintln(os.Stderr, "--question is required")
+		os.Exit(1)
+	}
+	if *searchQuery == "" && *passageIDsFlag == "" {
+		fmt.Fprintln(os.Stderr, "either --search or --passage-ids must be provided")
+		os.Exit(1)
+	}
+	store, err := openStore(*dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open: %v\n", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	var hits []grounding.SearchHit
+	if *searchQuery != "" {
+		hits, err = store.Search(ctx, *searchQuery, *limit)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "search: %v\n", err)
+			os.Exit(2)
+		}
+	} else {
+		ids := strings.Split(*passageIDsFlag, ",")
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			p, err := store.GetPassage(ctx, id)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "passage %s: %v\n", id, err)
+				continue
+			}
+			doc, _ := store.GetSourceDocument(ctx, p.DocumentID)
+			hits = append(hits, grounding.SearchHit{Passage: p, Source: doc, Score: 1.0})
+		}
+	}
+	if len(hits) == 0 {
+		fmt.Fprintln(os.Stderr, "no passages available — ingest more or broaden --search")
+		os.Exit(2)
+	}
+
+	fmt.Fprintf(os.Stderr, "[cite] %d passage(s) supplied to model=%s …\n", len(hits), *model)
+	res, err := grounding.RunCitationAgent(ctx, store, grounding.CiteRequest{
+		Question:  *question,
+		Hits:      hits,
+		Model:     *model,
+		ClaudeBin: *claudeBin,
+		Timeout:   *timeout,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cite: %v\n", err)
+		os.Exit(2)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+
+	out := map[string]interface{}{
+		"cost_usd":     res.CostUSD,
+		"duration_s":   res.Duration.Seconds(),
+		"tokens_in":    res.TokensIn,
+		"tokens_out":   res.TokensOut,
+		"model":        *model,
+	}
+	if res.Grounded != nil {
+		out["status"] = "PASS"
+		out["validator_version"] = res.Grounded.ValidatorVersion()
+		// Convert Grounded.Claims() to wire format.
+		claims := []map[string]interface{}{}
+		for _, c := range res.Grounded.Claims() {
+			cits := []map[string]interface{}{}
+			for _, cit := range c.Citations {
+				cits = append(cits, map[string]interface{}{
+					"passage_id":     cit.PassageID,
+					"passage_hash":   hex.EncodeToString(cit.PassageHash[:]),
+					"verbatim_quote": cit.VerbatimQuote,
+				})
+			}
+			claims = append(claims, map[string]interface{}{
+				"id":        c.ID,
+				"text":      c.Text,
+				"citations": cits,
+			})
+		}
+		out["claims"] = claims
+		out["narrative"] = res.Grounded.Narrative()
+		_ = enc.Encode(out)
+		return
+	}
+	if res.ValidationErr != nil {
+		out["status"] = "FAIL"
+		violations := []map[string]string{}
+		for _, v := range res.ValidationErr.Violations {
+			violations = append(violations, map[string]string{
+				"invariant": v.Invariant,
+				"claim_id":  v.ClaimID,
+				"detail":    v.Detail,
+			})
+		}
+		out["violations"] = violations
+		out["candidate"] = candidateToWire(res.Candidate)
+		_ = enc.Encode(out)
+		os.Exit(2)
+	}
+	out["status"] = "ERROR"
+	out["raw_result"] = res.RawResult
+	_ = enc.Encode(out)
+	os.Exit(2)
+}
+
+func candidateToWire(c *grounding.CandidateOutput) interface{} {
+	if c == nil {
+		return nil
+	}
+	claims := []map[string]interface{}{}
+	for _, cl := range c.Claims {
+		cits := []map[string]interface{}{}
+		for _, cit := range cl.Citations {
+			cits = append(cits, map[string]interface{}{
+				"passage_id":     cit.PassageID,
+				"passage_hash":   hex.EncodeToString(cit.PassageHash[:]),
+				"verbatim_quote": cit.VerbatimQuote,
+			})
+		}
+		claims = append(claims, map[string]interface{}{
+			"id":        cl.ID,
+			"text":      cl.Text,
+			"citations": cits,
+		})
+	}
+	return map[string]interface{}{
+		"claims":    claims,
+		"narrative": c.Narrative,
+	}
 }
 
 // runGroundingValidate reads a CandidateOutput JSON from stdin and writes the
