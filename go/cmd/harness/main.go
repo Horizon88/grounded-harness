@@ -86,6 +86,8 @@ func main() {
 		runMem(os.Args[2:])
 	case "pre-compact":
 		runPreCompact(os.Args[2:])
+	case "grounding":
+		runGrounding(os.Args[2:])
 	case "version":
 		fmt.Printf("%s (Hokage)\n", version)
 	case "--version", "-v":
@@ -131,6 +133,10 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  codex-loop <start|status|stop> ...   Run the Codex-native long-running loop")
 	fmt.Fprintln(os.Stderr, "  mem health              Check harness-mem health (~/.claude-mem/)")
 	fmt.Fprintln(os.Stderr, "  pre-compact             Evaluate whether PreCompact should be blocked")
+	fmt.Fprintln(os.Stderr, "  grounding ingest pubmed --query \"...\"  Ingest PubMed papers into Passage store")
+	fmt.Fprintln(os.Stderr, "  grounding stats         Show grounding store contents")
+	fmt.Fprintln(os.Stderr, "  grounding query --passage-id ID  Fetch a passage by ID")
+	fmt.Fprintln(os.Stderr, "  grounding validate      Validate CandidateOutput JSON from stdin")
 	fmt.Fprintln(os.Stderr, "  version                 Print version")
 }
 
