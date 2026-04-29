@@ -343,6 +343,35 @@ func runGroundingCite(args []string) {
 	if res.Grounded != nil {
 		out["status"] = "PASS"
 		out["validator_version"] = res.Grounded.ValidatorVersion()
+		// Build source registry for cited passages so callers can render
+		// without extra round-trips. Keyed by passage_id.
+		sources := map[string]map[string]interface{}{}
+		seenPassage := map[string]bool{}
+		for _, c := range res.Grounded.Claims() {
+			for _, cit := range c.Citations {
+				if seenPassage[cit.PassageID] {
+					continue
+				}
+				seenPassage[cit.PassageID] = true
+				p, err := store.GetPassage(ctx, cit.PassageID)
+				if err != nil {
+					continue
+				}
+				doc, err := store.GetSourceDocument(ctx, p.DocumentID)
+				if err != nil {
+					continue
+				}
+				sources[cit.PassageID] = map[string]interface{}{
+					"source_system": doc.SourceSystem,
+					"external_id":   doc.ExternalID,
+					"url":           doc.URL,
+					"title":         doc.Title,
+					"authors":       doc.Authors,
+					"published_at":  doc.PublishedAt.Format("2006-01-02"),
+					"status":        doc.Status.String(),
+				}
+			}
+		}
 		// Convert Grounded.Claims() to wire format.
 		claims := []map[string]interface{}{}
 		for _, c := range res.Grounded.Claims() {
@@ -362,6 +391,7 @@ func runGroundingCite(args []string) {
 		}
 		out["claims"] = claims
 		out["narrative"] = res.Grounded.Narrative()
+		out["sources"] = sources
 		_ = enc.Encode(out)
 		return
 	}

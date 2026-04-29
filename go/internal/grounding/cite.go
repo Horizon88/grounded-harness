@@ -78,6 +78,15 @@ const citationSchema = `{
     },
     "narrative": {"type": "string"}
   }
+}
+
+EXAMPLE OF A VALID OUTPUT:
+{
+  "claims": [
+    {"id": "c1", "text": "BaEV uses ASCT1 and ASCT2 as entry receptors.",
+     "citations": [{"passage_id": "psg-abc", "passage_hash": "0bdee89b...", "verbatim_quote": "BaEVRLess targets the neutral amino acid transporters ASCT1 and ASCT2"}]}
+  ],
+  "narrative": "BaEV enters HSCs via ASCT1/2 [[claim:c1]]. (Optional framing transitions are tagged [[nonfactual]].)"
 }`
 
 // citationSystem is the system prompt that frames the task. The Grounding
@@ -124,6 +133,11 @@ Strict content rules — every output is post-validated; violations are rejected
 5. Keep each Claim atomic — one assertion per claim.
 6. Use opaque PassageIDs only. Do NOT include DOIs, PMIDs, URLs, or author
    names in claim text.
+7. NARRATIVE IS OPTIONAL. If you include a "narrative" field, every factual
+   sentence in it MUST end with at least one [[claim:ID]] marker that points
+   to a Claim.id you defined above. Pure framing/transition sentences MUST
+   end with [[nonfactual]]. If you cannot reliably tag every sentence, OMIT
+   the narrative — return only "claims" and skip "narrative" entirely.
 
 Begin output with '{' now.`
 
@@ -180,11 +194,14 @@ func RunCitationAgent(ctx context.Context, store *SQLiteStore, req CiteRequest) 
 	cmd.Stderr = &stderr
 
 	t0 := time.Now()
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("claude -p failed: %v\nstderr: %s\nstdout head: %s",
-			err, truncate(stderr.String(), 800), truncate(stdout.String(), 800))
-	}
+	runErr := cmd.Run()
 	dur := time.Since(t0)
+	// Don't fail fast on non-zero exit — claude -p emits JSON envelopes with
+	// is_error:true on auth/policy failures, which is more useful to surface.
+	if runErr != nil && stdout.Len() == 0 {
+		return nil, fmt.Errorf("claude -p failed (no stdout): %v\nstderr: %s",
+			runErr, truncate(stderr.String(), 800))
+	}
 
 	// Parse the outer claude-JSON envelope.
 	type claudeUsage struct {
@@ -195,6 +212,7 @@ func RunCitationAgent(ctx context.Context, store *SQLiteStore, req CiteRequest) 
 		Result           string          `json:"result"`
 		StructuredOutput json.RawMessage `json:"structured_output"`
 		IsError          bool            `json:"is_error"`
+		APIErrorStatus   *int            `json:"api_error_status"`
 		StopReason       string          `json:"stop_reason"`
 		TotalCost        float64         `json:"total_cost_usd"`
 		Usage            claudeUsage     `json:"usage"`
@@ -206,8 +224,14 @@ func RunCitationAgent(ctx context.Context, store *SQLiteStore, req CiteRequest) 
 		return nil, fmt.Errorf("decode claude envelope: %v\nstdout head: %s", err, truncate(stdout.String(), 800))
 	}
 	if cj.IsError {
-		return nil, fmt.Errorf("claude refused / errored: stop_reason=%s result_head=%q",
-			cj.StopReason, truncate(cj.Result, 400))
+		hint := ""
+		if cj.APIErrorStatus != nil && *cj.APIErrorStatus == 401 {
+			hint = " — Claude Max auth has expired; run `claude` interactively to re-auth, then retry."
+		} else if cj.StopReason == "refusal" {
+			hint = " — model declined the task; try a different model (e.g., --model sonnet) or narrow the question."
+		}
+		return nil, fmt.Errorf("claude error: stop_reason=%s api_status=%v%s\nresult: %s",
+			cj.StopReason, cj.APIErrorStatus, hint, truncate(cj.Result, 400))
 	}
 
 	// When --json-schema is used, claude -p emits structured_output rather
