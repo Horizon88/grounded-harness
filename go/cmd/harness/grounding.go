@@ -48,11 +48,36 @@ func runGrounding(args []string) {
 }
 
 func defaultGroundingDB() string {
+	// Resolution order:
+	// 1. $BIOIDEA_GROUNDING_DB (explicit override)
+	// 2. <repo>/state/grounding.db where <repo> is inferred from the binary's
+	//    parent's parent (bin/harness-* → repo root). This makes clone-and-go
+	//    work across machines: the corpus travels with the repo.
+	// 3. $HOME/.grounded-harness/grounding.db (legacy default; backwards-compat)
 	if v := os.Getenv("BIOIDEA_GROUNDING_DB"); v != "" {
 		return v
 	}
+	if exe, err := os.Executable(); err == nil {
+		// resolve symlinks (the wrapper script is a shell shim that execs the
+		// platform-specific binary, but we may be the platform-specific binary
+		// directly)
+		if real, err2 := filepath.EvalSymlinks(exe); err2 == nil {
+			exe = real
+		}
+		// .../bin/harness-darwin-arm64 → ../state/grounding.db
+		repoState := filepath.Join(filepath.Dir(filepath.Dir(exe)), "state", "grounding.db")
+		if _, err := os.Stat(repoState); err == nil {
+			return repoState
+		}
+	}
 	if v := os.Getenv("HOME"); v != "" {
-		return filepath.Join(v, ".grounded-harness", "grounding.db")
+		legacy := filepath.Join(v, ".grounded-harness", "grounding.db")
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
+		}
+		// fall through: still return the legacy path so first-run ingest
+		// creates it where users have always expected it.
+		return legacy
 	}
 	return "grounding.db"
 }
